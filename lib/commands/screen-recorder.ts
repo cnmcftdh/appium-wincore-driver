@@ -1,5 +1,6 @@
 import type {ChildProcessWithoutNullStreams} from 'node:child_process';
 import {spawn} from 'node:child_process';
+import {once} from 'node:events';
 
 import {fs, net, util} from 'appium/support.js';
 import {waitForCondition} from 'asyncbox';
@@ -14,6 +15,7 @@ const PROCESS_SHUTDOWN_TIMEOUT = 10 * 1000;
 export const DEFAULT_EXT = 'mp4';
 const DEFAULT_FPS = 15;
 const DEFAULT_PRESET = 'veryfast';
+const EVEN_DIMENSIONS_FILTER = 'pad=ceil(iw/2)*2:ceil(ih/2)*2';
 
 export interface ScreenRecorderOptions {
   fps?: number;
@@ -76,6 +78,7 @@ export class ScreenRecorder {
   private _preset: string;
   private _videoFilter?: string;
   private _timeLimit: number;
+  private _cleanupPromise: Promise<void> | null = null;
 
   /**
    * @param videoPath - Local path to write the recording to.
@@ -112,21 +115,43 @@ export class ScreenRecorder {
    * @returns True if the ffmpeg recording process is currently running.
    */
   isRunning(): boolean {
-    return !!this._process && !this._process.killed;
+    return (
+      this._process !== null &&
+      !this._process.killed &&
+      this._process.exitCode === null &&
+      this._process.signalCode === null
+    );
+  }
+
+  private _cleanupPartialVideo(): Promise<void> {
+    if (this._cleanupPromise) {
+      return this._cleanupPromise;
+    }
+    const task = (async () => {
+      try {
+        const videoPath = await this.getVideoPath();
+        if (videoPath) {
+          await fs.rimraf(videoPath);
+        }
+      } catch (e) {
+        this._driver.log.warn(`Failed to clean up partial screen recording: ${(e as Error).message}`);
+      } finally {
+        this._cleanupPromise = null;
+      }
+    })();
+    this._cleanupPromise = task;
+    return task;
   }
 
   async _enforceTermination(): Promise<string> {
-    if (this._process && this.isRunning()) {
+    if (this.isRunning() && this._process) {
       this._driver.log.debug('Force-stopping the currently running video recording');
       try {
         this._process.kill('SIGKILL');
       } catch {}
     }
     this._process = null;
-    const videoPath = await this.getVideoPath();
-    if (videoPath) {
-      await fs.rimraf(videoPath);
-    }
+    await this._cleanupPartialVideo();
     return '';
   }
 
@@ -137,6 +162,10 @@ export class ScreenRecorder {
    */
   async start(): Promise<void> {
     const ffmpegPath = await getBundledFfmpegPath(this._driver);
+
+    const customVideoFilter =
+      typeof this._videoFilter === 'string' ? this._videoFilter.trim().replace(/,+\s*$/, '') : '';
+    const videoFilter = customVideoFilter ? `${customVideoFilter},${EVEN_DIMENSIONS_FILTER}` : EVEN_DIMENSIONS_FILTER;
 
     const args: string[] = [
       '-loglevel',
@@ -165,44 +194,50 @@ export class ScreenRecorder {
       '-fflags',
       'nobuffer',
       '-vf',
-      'pad=ceil(iw/2)*2:ceil(ih/2)*2',
-      ...(this._videoFilter ? ['-filter:v', this._videoFilter] : []),
+      videoFilter,
       this._videoPath,
     ];
 
-    this._process = spawn(ffmpegPath, args, {windowsHide: true});
-
     this._driver.log.debug(`Starting ffmpeg: ${util.quote([ffmpegPath, ...args])}`);
 
-    this._process.stdout.on('data', (data: Buffer) => {
+    let proc: ChildProcessWithoutNullStreams;
+    try {
+      proc = spawn(ffmpegPath, args, {windowsHide: true});
+      // Attach immediately so an 'error' event right after 'spawn' never ends Appium
+      proc.on('error', (e) => this._driver.log.warn(`ffmpeg process error: ${e.message}`));
+      await once(proc, 'spawn');
+    } catch (e) {
+      throw new Error(`Cannot start ffmpeg from '${ffmpegPath}': ${(e as Error).message}`, {cause: e});
+    }
+
+    this._process = proc;
+
+    proc.stdout.on('data', (data: Buffer) => {
       const out = data.toString();
       if (out.trim()) {
         this._driver.log.debug(`[ffmpeg] ${out.trim()}`);
       }
     });
 
-    this._process.stderr.on('data', (data: Buffer) => {
+    proc.stderr.on('data', (data: Buffer) => {
       const out = data.toString();
       if (out.trim()) {
         this._driver.log.debug(`[ffmpeg] ${out.trim()}`);
       }
     });
 
-    this._process.stdin.on('error', (e) => this._driver.log.debug(`ffmpeg input error: ${e.message}`));
+    proc.stdin.on('error', (e) => this._driver.log.debug(`ffmpeg input error: ${e.message}`));
 
-    this._process.once('exit', async (code: number, signal: string) => {
-      this._process = null;
+    proc.once('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+      if (this._process === proc) {
+        this._process = null;
+      }
       if (code === 0) {
         this._driver.log.debug('Screen recording exited without errors');
       } else {
-        await this._enforceTermination();
+        void this._cleanupPartialVideo();
         this._driver.log.warn(`Screen recording exited with error code ${code}, signal ${signal}`);
       }
-    });
-
-    await new Promise<void>((resolve, reject) => {
-      this._process?.once('error', reject);
-      setTimeout(resolve, 50);
     });
 
     try {
@@ -211,7 +246,7 @@ export class ScreenRecorder {
           if (await this.getVideoPath()) {
             return true;
           }
-          if (!this._process) {
+          if (this._process !== proc || !this.isRunning()) {
             throw new Error('ffmpeg process died unexpectedly');
           }
           return false;
@@ -243,28 +278,54 @@ export class ScreenRecorder {
       return await this._enforceTermination();
     }
 
-    if (!this.isRunning()) {
+    const proc = this._process;
+    if (!proc || !this.isRunning()) {
       this._driver.log.debug('Screen recording is not running. Returning the recent result');
+      if (this._cleanupPromise) {
+        await this._cleanupPromise;
+      }
       return await this.getVideoPath();
     }
 
-    return new Promise<string>((resolve, reject) => {
-      const timer = setTimeout(async () => {
-        await this._enforceTermination();
-        reject(new Error(`Screen recording has failed to exit after ${PROCESS_SHUTDOWN_TIMEOUT}ms`));
-      }, PROCESS_SHUTDOWN_TIMEOUT);
+    let code: number | null;
+    let signal: NodeJS.Signals | null;
+    try {
+      ({code, signal} = await new Promise<{code: number | null; signal: NodeJS.Signals | null}>((resolve, reject) => {
+        const cleanup = () => {
+          clearTimeout(timer);
+          proc.off('exit', onExit);
+        };
+        const onExit = (exitCode: number | null, exitSignal: NodeJS.Signals | null) => {
+          cleanup();
+          resolve({code: exitCode, signal: exitSignal});
+        };
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(new Error(`Screen recording has failed to exit after ${PROCESS_SHUTDOWN_TIMEOUT}ms`));
+        }, PROCESS_SHUTDOWN_TIMEOUT);
 
-      this._process?.once('exit', async (code: number, signal: string) => {
-        clearTimeout(timer);
-        if (code === 0) {
-          resolve(await this.getVideoPath());
-        } else {
-          reject(new Error(`Screen recording exited with error code ${code}, signal ${signal}`));
+        proc.once('exit', onExit);
+        try {
+          if (!proc.stdin.destroyed && !proc.stdin.writableEnded) {
+            proc.stdin.write('q');
+            proc.stdin.end();
+          }
+        } catch (e) {
+          cleanup();
+          reject(e);
         }
-      });
+      }));
+    } catch (err) {
+      await this._enforceTermination();
+      throw err;
+    }
 
-      this._process?.stdin?.write('q');
-      this._process?.stdin?.end();
-    });
+    if (code === 0) {
+      return await this.getVideoPath();
+    }
+    if (this._cleanupPromise) {
+      await this._cleanupPromise;
+    }
+    throw new Error(`Screen recording exited with error code ${code}, signal ${signal}`);
   }
 }
