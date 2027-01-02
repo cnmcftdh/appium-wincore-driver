@@ -9,11 +9,13 @@ import {mkdtemp, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {describe, it, mock} from 'node:test';
+import {fileURLToPath} from 'node:url';
 
 import {mockModule} from '../helpers/mock.js';
 import {createUser32Mock, mockUser32} from '../helpers/user32.js';
 
 const MISSING_EXE = 'no-such-dir/server.exe';
+const MOCK_SERVER_FIXTURE = fileURLToPath(new URL('./mock-server-fixture.js', import.meta.url));
 // spawn() throws at once if the command line is too long
 const TOO_LONG_COMMAND: [string, string[]] = [process.execPath, ['x'.repeat(5_000_000)]];
 // Answers each request, and ends without an answer in the middle of a long one
@@ -106,23 +108,8 @@ describe('WincoreServerClient process errors', () => {
   });
 
   it('does not wait for the dispose timeout when the server exits without replying to dispose', async (t) => {
-    const exitOnDispose = `
-      let input = '';
-      process.stdin.setEncoding('utf8').on('data', (chunk) => {
-        input += chunk;
-        const lines = input.split('\\n');
-        input = lines.pop();
-        for (const line of lines) {
-          if (!line) continue;
-          const {id, method} = JSON.parse(line);
-          if (method === 'dispose') {
-            process.exit(0);
-          }
-          console.log(JSON.stringify({id, ok: true, result: 'pong', duration_ms: 0}));
-        }
-      });`;
     const dir = await mkdtemp(join(tmpdir(), 'wincore-dispose-'));
-    command = [process.execPath, ['-e', exitOnDispose]];
+    command = [process.execPath, [MOCK_SERVER_FIXTURE, 'exit-on-dispose']];
     const client = new WincoreServerClient(log, join(dir, 'dispose.jsonl'));
     const stream = (client as any).recordingStream;
     t.after(async () => {
@@ -145,27 +132,8 @@ describe('WincoreServerClient process errors', () => {
   });
 
   it('disposes the spawned server and recording stream if the startup ping fails', async (t) => {
-    const failPing = `
-      let input = '';
-      process.stdin.setEncoding('utf8').on('data', (chunk) => {
-        input += chunk;
-        const lines = input.split('\\n');
-        input = lines.pop();
-        for (const line of lines) {
-          if (!line) continue;
-          const {id, method} = JSON.parse(line);
-          if (method === 'debug:ping') {
-            console.log(JSON.stringify({id, error: {code: 'InternalError', message: 'ping failed'}, duration_ms: 0}));
-          } else {
-            console.log(JSON.stringify({id, ok: true, result: 'ok', duration_ms: 0}));
-            if (method === 'dispose') {
-              process.exit(0);
-            }
-          }
-        }
-      });`;
     const dir = await mkdtemp(join(tmpdir(), 'wincore-ping-'));
-    command = [process.execPath, ['-e', failPing]];
+    command = [process.execPath, [MOCK_SERVER_FIXTURE, 'fail-ping']];
     const client = new WincoreServerClient(log, join(dir, 'ping-fail.jsonl'));
     const stream = (client as any).recordingStream;
     t.after(async () => {
@@ -187,23 +155,8 @@ describe('WincoreServerClient process errors', () => {
   });
 
   it('kills the server and rejects start() if startup ping fails and dispose is ignored', async (t) => {
-    const hangOnDispose = `
-      let input = '';
-      process.stdin.setEncoding('utf8').on('data', (chunk) => {
-        input += chunk;
-        const lines = input.split('\\n');
-        input = lines.pop();
-        for (const line of lines) {
-          if (!line) continue;
-          const {id, method} = JSON.parse(line);
-          if (method === 'debug:ping') {
-            console.log(JSON.stringify({id, error: {code: 'InternalError', message: 'ping failed'}, duration_ms: 0}));
-          }
-          // Intentionally ignore 'dispose' and stay alive
-        }
-      });`;
     const dir = await mkdtemp(join(tmpdir(), 'wincore-ping-hang-'));
-    command = [process.execPath, ['-e', hangOnDispose]];
+    command = [process.execPath, [MOCK_SERVER_FIXTURE, 'fail-ping-hang-dispose']];
     const client = new WincoreServerClient(log, join(dir, 'ping-hang.jsonl'));
     const stream = (client as any).recordingStream;
     t.after(async () => {
@@ -228,22 +181,7 @@ describe('WincoreServerClient process errors', () => {
   });
 
   it('rejects other in-flight commands with disposed error when dispose times out', async (t) => {
-    const ignoreCommands = `
-      let input = '';
-      process.stdin.setEncoding('utf8').on('data', (chunk) => {
-        input += chunk;
-        const lines = input.split('\\n');
-        input = lines.pop();
-        for (const line of lines) {
-          if (!line) continue;
-          const {id, method} = JSON.parse(line);
-          if (method === 'debug:ping') {
-            console.log(JSON.stringify({id, ok: true, result: 'pong', duration_ms: 0}));
-          }
-          // Intentionally ignore other commands and 'dispose'
-        }
-      });`;
-    command = [process.execPath, ['-e', ignoreCommands]];
+    command = [process.execPath, [MOCK_SERVER_FIXTURE, 'ignore-commands']];
     const client = new WincoreServerClient(log);
     t.after(() => {
       if (lastProcess && lastProcess.exitCode === null && lastProcess.signalCode === null) {
