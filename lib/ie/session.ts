@@ -3,6 +3,7 @@ import type {ChildProcess} from 'node:child_process';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import path from 'node:path';
+import type {Interface} from 'node:readline';
 import {createInterface} from 'node:readline';
 
 import {errors, W3C_ELEMENT_KEY} from 'appium/driver.js';
@@ -25,8 +26,10 @@ type Pending = {
 
 export class IESession {
   private proc?: ChildProcess;
+  private rl?: Interface;
   private pending: Map<number, Pending> = new Map();
   private seq = 0;
+  private exited = false;
 
   constructor(
     private readonly hwnd: number,
@@ -39,17 +42,28 @@ export class IESession {
    */
   async start(): Promise<void> {
     const exe = bridgeExePath();
+    this.exited = false;
+    let proc: ChildProcess;
     try {
-      this.proc = spawn(exe, [], {
+      proc = spawn(exe, [], {
         stdio: ['pipe', 'pipe', 'inherit'],
       });
-      await once(this.proc, 'spawn');
+      this.proc = proc;
+      await once(proc, 'spawn');
     } catch (e) {
+      if (this.proc === proc!) {
+        this.proc = undefined;
+      }
       throw new errors.UnknownError(`Cannot start IEBridge from '${exe}': ${(e as Error).message}`);
     }
 
-    const rl = createInterface({input: this.proc.stdout!});
-    rl.on('line', (line) => {
+    if (this.exited || this.proc !== proc) {
+      proc.kill();
+      return;
+    }
+
+    this.rl = createInterface({input: proc.stdout!});
+    this.rl.on('line', (line) => {
       let resp: Record<string, unknown>;
       try {
         resp = JSON.parse(line);
@@ -73,29 +87,60 @@ export class IESession {
     });
 
     const handleExit = (reason: string) => {
-      for (const cb of this.pending.values()) {
-        cb.reject(new Error(reason));
+      if (!this.cleanup(reason)) {
+        return;
       }
-      this.pending.clear();
       this.onExit?.(reason);
     };
-    this.proc.on('exit', () => handleExit('IEBridge process exited'));
+    proc.on('exit', () => handleExit('IEBridge process exited'));
     // An 'error' event without a listener would end the whole Appium process
-    this.proc.on('error', (e) => handleExit(`IEBridge process failed: ${e.message}`));
-    this.proc.stdin!.on('error', () => {
+    proc.on('error', (e) => handleExit(`IEBridge process failed: ${e.message}`));
+    proc.stdin!.on('error', () => {
       /* reported by the callback of write() */
     });
   }
 
+  private cleanup(reason: string): ChildProcess | undefined {
+    if (this.exited) {
+      return undefined;
+    }
+    this.exited = true;
+    this.rl?.close();
+    this.rl = undefined;
+    for (const cb of this.pending.values()) {
+      cb.reject(new Error(reason));
+    }
+    this.pending.clear();
+    const proc = this.proc;
+    this.proc = undefined;
+    return proc;
+  }
+
   private send(cmd: string, extra: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    if (
+      !this.proc ||
+      !this.proc.stdin ||
+      this.exited ||
+      this.proc.killed ||
+      this.proc.exitCode !== null ||
+      this.proc.stdin.destroyed
+    ) {
+      return Promise.reject(new Error(`IEBridge process is not running (cannot send ${cmd})`));
+    }
     return new Promise((resolve, reject) => {
       const seq = ++this.seq;
       this.pending.set(seq, {resolve, reject});
-      this.proc!.stdin!.write(JSON.stringify({seq, cmd, hwnd: this.hwnd, ...extra}) + '\n', (e) => {
-        if (e && this.pending.delete(seq)) {
-          reject(new Error(`Cannot send ${cmd} to IEBridge: ${e.message}`));
+      try {
+        this.proc!.stdin!.write(JSON.stringify({seq, cmd, hwnd: this.hwnd, ...extra}) + '\n', (e) => {
+          if (e && this.pending.delete(seq)) {
+            reject(new Error(`Cannot send ${cmd} to IEBridge: ${e.message}`));
+          }
+        });
+      } catch (e) {
+        if (this.pending.delete(seq)) {
+          reject(new Error(`Cannot send ${cmd} to IEBridge: ${(e as Error).message}`));
         }
-      });
+      }
     });
   }
 
@@ -194,19 +239,31 @@ export class IESession {
   }
 
   dispose(): void {
-    this.proc?.kill();
+    this.cleanup('IEBridge session disposed')?.kill();
   }
 }
 
 type CmdSpec = {cmd: string; value: string};
 
+function escapeCssAttributeValue(value: string): string {
+  return value.replace(/[\\"\n\r\f\0]/g, (ch) => {
+    if (ch === '\\' || ch === '"') {
+      return `\\${ch}`;
+    }
+    if (ch === '\0') {
+      return '\\fffd ';
+    }
+    return `\\${ch.charCodeAt(0).toString(16)} `;
+  });
+}
+
 function strategyToCmd(strategy: string, multi: boolean, value: string): CmdSpec {
   switch (strategy) {
     case 'id':
       // HTML ids are unique — multi is technically invalid, but we handle it
-      // via CSS selector to avoid silently returning wrong results.
+      // via a quoted CSS attribute selector so special characters remain valid.
       if (multi) {
-        return {cmd: 'findElementsCssAll', value: `#${value}`};
+        return {cmd: 'findElementsCssAll', value: `[id="${escapeCssAttributeValue(value)}"]`};
       }
       return {cmd: 'findElementById', value};
     case 'css selector':
@@ -222,6 +279,10 @@ function strategyToCmd(strategy: string, multi: boolean, value: string): CmdSpec
 const sessions = new Map<string, IESession>();
 
 export function registerIESession(sessionId: string, s: IESession): void {
+  const existing = sessions.get(sessionId);
+  if (existing && existing !== s) {
+    existing.dispose();
+  }
   sessions.set(sessionId, s);
 }
 
